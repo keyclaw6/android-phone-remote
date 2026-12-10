@@ -1,0 +1,190 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "adbutils==2.12.0",
+#   "certifi==2026.10.23",
+#   "charset-normalizer==3.5.2",
+#   "click==8.5.0",
+#   "decorator==5.3.1",
+#   "deprecation==2.1.0",
+#   "idna==3.20",
+#   "lxml==6.1.3",
+#   "packaging==26.3",
+#   "pillow==13.0.0",
+#   "requests==2.34.2",
+#   "retry2==0.9.5",
+#   "uiautomator2==3.7.1",
+#   "urllib3==2.8.0",
+# ]
+# ///
+"""Control an Android phone from this computer, over USB or over the network (Tailscale) with ADB.
+
+    phone list                          configured phones
+    phone [-p NAME] status              which route answers, model, battery, screen
+    phone [-p NAME] u2 COMMAND ...      read and drive the screen (observe, tap, type, swipe, press,
+                                        launch, screenshot, wake, notifications, stop)
+    phone [-p NAME] adb ARGS ...        any adb command against that phone
+    phone [-p NAME] sms SENDER          newest inbox SMS whose sender contains SENDER
+    phone [-p NAME] tcpip               over USB: open network ADB on port 5555 (until the next reboot)
+    phone add NAME [--address IP:5555] [--serial USB_SERIAL] [--default]
+
+Phones live in ~/.config/phone-remote/phones.toml (or $PHONE_REMOTE_CONFIG). --route usb|net forces a
+route; the default tries USB first, then the network address.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG = Path(os.environ.get("PHONE_REMOTE_CONFIG", Path.home() / ".config" / "phone-remote" / "phones.toml"))
+
+
+def load():
+    if not CONFIG.exists():
+        return {"phones": {}}
+    data = tomllib.loads(CONFIG.read_text())
+    data.setdefault("phones", {})
+    return data
+
+
+def save(data):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f'default = {json.dumps(data["default"])}', ""] if data.get("default") else []
+    for name, phone in data["phones"].items():
+        lines.append(f"[phones.{name}]")
+        lines += [f"{key} = {json.dumps(str(value))}" for key, value in phone.items() if value]  # valid TOML strings
+        lines.append("")
+    CONFIG.write_text("\n".join(lines))
+
+
+def adb(*args, timeout=20):
+    """(exit code, stdout, stderr), stripped."""
+    done = subprocess.run(["adb", *args], capture_output=True, text=True, timeout=timeout)
+    return done.returncode, done.stdout.strip(), done.stderr.strip()
+
+
+def state(serial):
+    code, out, _ = adb("-s", serial, "get-state", timeout=10)
+    return out if code == 0 else ""
+
+
+def pick(data, name):
+    phones = data["phones"]
+    name = name or data.get("default") or (next(iter(phones)) if len(phones) == 1 else None)
+    if not name or name not in phones:
+        which = f"No phone named {name!r}" if name else "Several phones and no default; pick one with -p NAME"
+        sys.exit(f"{which if phones else 'No phones configured'} ({CONFIG}); "
+                 f"configured: {', '.join(phones) or 'none'}. Add one with `phone add`.")
+    return name, phones[name]
+
+
+def usb_ok(phone):
+    serial = phone.get("serial")
+    return bool(serial) and state(serial) == "device"
+
+
+def net_ok(phone):
+    address = phone.get("address")
+    if not address:
+        return False
+    adb("connect", address, timeout=15)
+    return state(address) == "device"
+
+
+def route(phone, forced):
+    if forced in (None, "usb") and usb_ok(phone):
+        return phone["serial"]
+    if forced in (None, "net") and net_ok(phone):
+        return phone["address"]
+    tried = {"usb": "USB", "net": "network"}.get(forced, "USB and network")
+    hint = (" Not authorized: accept the 'Allow USB debugging' prompt on the phone."
+            if any("unauthorized" in " ".join(adb("-s", s, "get-state")[1:]) for s in (phone.get("serial"), phone.get("address")) if s) else "")
+    sys.exit(f"Phone not reachable over {tried}.{hint} Network needs Tailscale on both ends and port 5555 open "
+             "(Shizuku TCP mode, or `phone tcpip` over USB after a reboot).")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="phone", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-p", "--phone", help="phone name from the config")
+    parser.add_argument("--route", choices=["usb", "net"], help="force USB or network")
+    parser.add_argument("cmd", choices=["list", "status", "u2", "adb", "sms", "tcpip", "add"])
+    parser.add_argument("rest", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    data = load()
+
+    if args.cmd == "list":
+        if not data["phones"]:
+            print(f"No phones configured in {CONFIG}; add one with `phone add`.")
+        for name, phone in data["phones"].items():
+            mark = " (default)" if name == data.get("default") else ""
+            print(f"{name}{mark}: address={phone.get('address', '-')} serial={phone.get('serial', '-')} model={phone.get('model', '-')}")
+        return
+    if args.cmd == "add":
+        sub = argparse.ArgumentParser(prog="phone add")
+        sub.add_argument("name")
+        sub.add_argument("--address", help="TAILSCALE_IP:5555")
+        sub.add_argument("--serial", help="USB serial from `adb devices`")
+        sub.add_argument("--model")
+        sub.add_argument("--default", action="store_true")
+        a = sub.parse_args(args.rest)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", a.name):
+            sys.exit("NAME: letters, digits, - and _ only")
+        phone = data["phones"].setdefault(a.name, {})
+        phone.update({k: v for k, v in {"address": a.address, "serial": a.serial, "model": a.model}.items() if v})
+        if a.default or not data.get("default"):
+            data["default"] = a.name
+        save(data)
+        print(f"saved {a.name} in {CONFIG}")
+        return
+
+    name, phone = pick(data, args.phone)
+    if args.cmd == "tcpip":
+        if args.rest:
+            sys.exit("usage: phone [-p NAME] tcpip   (opens network ADB on port 5555 over USB; takes no arguments)")
+        if not usb_ok(phone):
+            sys.exit("tcpip needs the phone on USB (and its serial in the config).")
+        code, out, err = adb("-s", phone["serial"], "tcpip", "5555")
+        print(out or err)
+        sys.exit(code)
+    serial = route(phone, args.route)
+    if args.cmd == "status":
+        props = {p: adb("-s", serial, "shell", "getprop", p)[1] or "?" for p in ("ro.product.model", "ro.build.version.release")}
+        battery = re.search(r"level: (\d+)", adb("-s", serial, "shell", "dumpsys", "battery")[1])
+        power = adb("-s", serial, "shell", "dumpsys", "power")[1]
+        awake = re.search(r"mWakefulness=(\w+)", power)
+        locked = adb("-s", serial, "shell", "dumpsys", "window")[1]
+        # The current keyguard state; mDreamingLockscreen only remembers it from when the screensaver started.
+        lock = re.search(r"isKeyguardShowing=(\w+)", locked) or re.search(r"mShowingLockscreen=(\w+)", locked)
+        print(f"{name}: via {'USB' if serial == phone.get('serial') else 'network'} {serial}; "
+              f"{props['ro.product.model']} Android {props['ro.build.version.release']}; "
+              f"battery {battery.group(1) if battery else '?'}%; screen {awake.group(1) if awake else '?'}; "
+              f"locked {lock.group(1) if lock else '?'}")
+    elif args.cmd == "adb":
+        sys.exit(subprocess.run(["adb", "-s", serial, *args.rest]).returncode)
+    elif args.cmd == "u2":
+        # PHONE_KEY keeps one keeper and one set of refs per phone, whichever route reaches it.
+        env = {**os.environ, "PHONE_SERIAL": serial, "PHONE_KEY": name}
+        sys.exit(subprocess.run([sys.executable, str(HERE / "u2ctl.py"), *args.rest], env=env).returncode)
+    elif args.cmd == "sms":
+        if len(args.rest) != 1 or not re.fullmatch(r"[A-Za-z0-9 +.-]+", args.rest[0]):
+            sys.exit("usage: phone sms SENDER (letters, digits, space, + . - only)")
+        # Only the newest message from that sender, so no other private message reaches the output.
+        query = (f"content query --uri content://sms/inbox --projection address:date:body "
+                 f"--where \"address LIKE '%{args.rest[0]}%'\" --sort 'date DESC'")
+        code, out, err = adb("-s", serial, "shell", query)
+        if code or not (out.startswith("Row: 0 address=") or out.startswith("No result")):
+            sys.exit(f"SMS query failed: {(err or out)[:300]}")
+        # A new row starts with "Row: N address=" (the projection order); a body may span lines.
+        print(re.split(r"\nRow: \d+ address=", out)[0])
+
+
+if __name__ == "__main__":
+    main()
