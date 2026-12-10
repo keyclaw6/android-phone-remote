@@ -42,13 +42,22 @@ Done means all of this holds, and you have checked each item yourself:
    he taps "Allow" with "Always allow from this computer" ticked. Ask him what to call each phone,
    then `phone add NAME --serial SERIAL --model MODEL`. Check `phone -p NAME --route usb status`
    and `phone -p NAME --route usb u2 observe`, then `phone -p NAME u2 stop`.
-3. **Tailscale.** Sign this computer in (`tailscale up`; he logs in in the browser) if it is not on
-   a tailnet yet. On each phone install Tailscale from Google Play (`phone -p NAME adb shell am
-   start -a android.intent.action.VIEW -d market://details?id=com.tailscale.ipn`) and sign it in to
-   the same tailnet as this computer. Make it survive reboots: in Android settings set Tailscale as Always-on VPN, and set Tailscale's
-   battery use to Unrestricted (Samsung: also add it to "Never sleeping apps"). Find the phone's
-   100.x address with `tailscale status` on this computer and save it:
-   `phone add NAME --address 100.x.y.z:5555`.
+3. **Tailscale.** It is what lets this computer reach the phone away from home (on mobile data
+   the phone sits behind the carrier's network and cannot be reached directly). He needs no new
+   password: a Tailscale account is made by signing in with his existing Google account, on the
+   free Personal plan. Explain that to him and do it with his yes. Install Tailscale on this
+   computer and sign in (`tailscale up`, or the app on macOS/Windows; choose "Sign in with Google"
+   and his Google account in the browser). On each phone install Tailscale from Google Play
+   (`phone -p NAME adb shell am start -a android.intent.action.VIEW -d
+   market://details?id=com.tailscale.ipn`) and sign in with the same Google account, which is
+   usually already on the phone. Allow the VPN prompt. Make it survive reboots: in Android settings
+   set Tailscale as Always-on VPN, and set its battery use to Unrestricted (Samsung: also add it to
+   "Never sleeping apps"). Find the phone's 100.x address with `tailscale status` on this computer
+   and save it: `phone add NAME --address 100.x.y.z:5555`.
+   If he does not want Tailscale, use the home network instead: give the phone a fixed address in
+   the router (DHCP reservation) or read it with `phone -p NAME adb shell ip -4 addr show wlan0`,
+   and save `phone add NAME --address 192.168.x.y:5555`. Then control works only while the phone
+   is on the same Wi-Fi as this computer: tell him so, and skip the mobile-data check in step 5.
 4. **Keep network ADB open (port 5555) across reboots.** Android closes it on every reboot. Install
    Shizuku-Next, an open-source app that starts itself at boot through wireless debugging and, in
    TCP mode, reopens port 5555: download the newest release APK from
